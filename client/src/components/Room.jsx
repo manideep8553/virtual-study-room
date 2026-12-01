@@ -10,7 +10,6 @@ import { Mic, MicOff, Video, VideoOff, PhoneOff, MessageSquare, Users, Shield, U
 
 const Room = ({ socket, roomId, roomName, username, onLeave, onRename }) => {
     // State
-    const [myStream, setMyStream] = useState(null);
     const [participants, setParticipants] = useState([]);
     const [remoteStreams, setRemoteStreams] = useState({});
     const [isMicOn, setIsMicOn] = useState(true);
@@ -20,8 +19,7 @@ const Room = ({ socket, roomId, roomName, username, onLeave, onRename }) => {
     const [newName, setNewName] = useState(username);
     const [showSidePanel, setShowSidePanel] = useState(window.innerWidth > 768);
     const [activeTab, setActiveTab] = useState('chat');
-    const [status, setStatus] = useState('Connecting...');
-    const [unreadCount, setUnreadCount] = useState(0);
+    const [, setStatus] = useState('Connecting...');
     const [isHandRaised, setIsHandRaised] = useState(false);
     const [isRenamingUser, setIsRenamingUser] = useState(false);
     const [tempName, setTempName] = useState(username);
@@ -74,25 +72,6 @@ const Room = ({ socket, roomId, roomName, username, onLeave, onRename }) => {
         const secs = seconds % 60;
         return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
     };
-
-    // Increment unread count if a message arrives and chat isn't active/visible
-    useEffect(() => {
-        const handleNewMessage = (data) => {
-            if (!showSidePanel || activeTab !== 'chat') {
-                setUnreadCount(prev => prev + 1);
-            }
-        };
-
-        socket.on('receive_message', handleNewMessage);
-        return () => socket.off('receive_message', handleNewMessage);
-    }, [socket, showSidePanel, activeTab]);
-
-    // Clear unread count when chat becomes active
-    useEffect(() => {
-        if (showSidePanel && activeTab === 'chat') {
-            setUnreadCount(0);
-        }
-    }, [showSidePanel, activeTab]);
 
     // Keep remoteStreamsRef in sync so retry logic doesn't use stale closures
     useEffect(() => {
@@ -162,12 +141,11 @@ const Room = ({ socket, roomId, roomName, username, onLeave, onRename }) => {
                     }
 
                     streamRef.current = stream;
-                    setMyStream(stream);
                     if (myVideoRef.current) {
                         myVideoRef.current.srcObject = stream;
                     }
                     myMediaStream = stream;
-                } catch (err) {
+                } catch {
                     if (!isMounted) return;
                     myMediaStream = new MediaStream();
                     streamRef.current = myMediaStream;
@@ -186,7 +164,7 @@ const Room = ({ socket, roomId, roomName, username, onLeave, onRename }) => {
                     { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' }
                 ];
                 try {
-                    const backendUrl = import.meta.env.VITE_BACKEND_URL || 'http://localhost:3001';
+                    const backendUrl = import.meta.env.VITE_BACKEND_URL || `http://${window.location.hostname}:3001`;
                     const resp = await fetch(`${backendUrl}/api/ice-servers`);
                     if (resp.ok) {
                         const cfServers = await resp.json();
@@ -234,7 +212,8 @@ const Room = ({ socket, roomId, roomName, username, onLeave, onRename }) => {
                 socket.on('connect', () => {
                     console.log("Socket Reconnected! Syncing room...");
                     if (peer?.id) {
-                        socket.emit('join_room', { roomId, username, peerId: peer.id });
+                        const savedKey = sessionStorage.getItem(`roomKey_${roomId}`);
+                        socket.emit('join_room', { roomId, username, peerId: peer.id, roomKey: savedKey });
                     }
                 });
 
@@ -290,7 +269,7 @@ const Room = ({ socket, roomId, roomName, username, onLeave, onRename }) => {
                     const retryTimeout = setTimeout(() => {
                         if (!streamReceived && !remoteStreamsRef.current?.[peerId]) {
                             console.warn(`[Retry] No stream from ${peerUsername} — retrying call...`);
-                            try { call.close(); } catch (e) {}
+                            try { call.close(); } catch { /* already closed */ }
                             callWithRetry(peerId, peerUsername, attempt + 1);
                         }
                     }, 12000);
@@ -398,8 +377,8 @@ const Room = ({ socket, roomId, roomName, username, onLeave, onRename }) => {
                             try {
                                 const audio = new Audio('/cling.mp3');
                                 audio.volume = 0.4;
-                                audio.play().catch(e => { });
-                            } catch (e) { }
+                                audio.play().catch(() => { });
+                            } catch { /* audio unavailable */ }
                         }
 
                         return {
@@ -1045,7 +1024,6 @@ const Room = ({ socket, roomId, roomName, username, onLeave, onRename }) => {
 const VideoPlayer = ({ stream, isVideoOn, username }) => {
     const videoRef = useRef();
     const [needsInteraction, setNeedsInteraction] = useState(false);
-    const [isAudioDetected, setIsAudioDetected] = useState(false);
 
     useEffect(() => {
         const video = videoRef.current;
@@ -1056,7 +1034,6 @@ const VideoPlayer = ({ stream, isVideoOn, username }) => {
             const audioTracks = stream.getAudioTracks();
             if (audioTracks.length > 0) {
                 console.log(`[VideoPlayer:${username}] Found audio track. Enabled: ${audioTracks[0].enabled}`);
-                setIsAudioDetected(true);
                 // Ensure audio track is enabled on the receiving end
                 audioTracks.forEach(t => t.enabled = true);
             }
@@ -1077,10 +1054,6 @@ const VideoPlayer = ({ stream, isVideoOn, username }) => {
 
             video.onloadedmetadata = handlePlay;
             if (video.readyState >= 1) handlePlay();
-
-            // Listen for changes in stream (like tracks being added)
-            stream.onactive = () => console.log(`[VideoPlayer:${username}] Stream active`);
-            stream.oninactive = () => console.log(`[VideoPlayer:${username}] Stream inactive`);
         }
     }, [stream, username, isVideoOn]);
 

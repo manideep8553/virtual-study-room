@@ -23,7 +23,7 @@ function App() {
     const savedUser = localStorage.getItem('vstudy_user');
     if (savedUser) {
       const user = JSON.parse(savedUser);
-      socket.emit('register_user', { email: user.email, mode: 'login' });
+      socket.emit('register_user', { email: user.email, name: user.name, mode: 'login' });
     }
 
     const handleUserRegistered = (user) => {

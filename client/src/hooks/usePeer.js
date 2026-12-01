@@ -1,11 +1,10 @@
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useState } from 'react';
 import { Peer } from 'peerjs';
 
 const usePeer = (socket, roomId, username) => {
     const [peer, setPeer] = useState(null);
     const [myStream, setMyStream] = useState(null);
-    const [peers, setPeers] = useState({}); // { socketId: { peerId, stream, username } }
-    const peersRef = useRef({});
+    const [peers] = useState({}); // { socketId: { peerId, stream, username } }
 
     useEffect(() => {
         const peerInstance = new Peer(undefined, {
@@ -39,7 +38,7 @@ const usePeer = (socket, roomId, username) => {
         peerInstance.on('open', (id) => {
             console.log('My peer ID is: ' + id);
             setPeer(peerInstance);
-            socket.emit('join-room', { roomId, peerId: id, username });
+            socket.emit('join_room', { roomId, peerId: id, username });
         });
 
         navigator.mediaDevices.getUserMedia({ video: true, audio: true }).then((stream) => {
@@ -47,7 +46,7 @@ const usePeer = (socket, roomId, username) => {
 
             peerInstance.on('call', (call) => {
                 call.answer(stream);
-                call.on('stream', (userVideoStream) => {
+                call.on('stream', () => {
                     // How do we know which user this belongs to? 
                     // We'll handle this via socket events to match peerId with socketId/username
                 });

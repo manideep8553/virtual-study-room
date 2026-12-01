@@ -120,7 +120,7 @@ function generateSummary(messages) {
   return { topic, duration, overview, points, references };
 }
 
-const Summarizer = ({ socket, roomId }) => {
+const Summarizer = ({ socket }) => {
   const [summary, setSummary] = useState(null);
   const [status, setStatus] = useState('idle');
   const [progress, setProgress] = useState(0);

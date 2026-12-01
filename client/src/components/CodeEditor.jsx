@@ -117,7 +117,6 @@ const CodeEditor = ({ socket, roomId, username }) => {
             
             // Judge0 returns base64_encoded=false, so we get plain strings
             const isError = data.status?.id > 3; 
-            const hasCompileError = !!data.compile_output;
             const result = {
                 stdout: data.stdout || '',
                 stderr: data.compile_output || data.stderr || data.message || '',
@@ -133,14 +132,13 @@ const CodeEditor = ({ socket, roomId, username }) => {
             if (shareMode !== 'private') {
                 socket?.emit('code_run_result', { roomId, ...result });
             }
-        } catch (err) {
+        } catch {
             setOutput({ stdout: '', stderr: 'Network error: Could not reach the execution server.', exitCode: 1 });
             setIsRunning(false);
         }
     };
 
     const isReadOnly = shareMode === 'view' && sharedBy !== username;
-    const canEdit = shareMode === 'private' || shareMode === 'edit' || sharedBy === username;
 
     return (
         <div style={{ height: '100%', display: 'flex', flexDirection: 'column', background: '#0d1117', color: '#e6edf3', fontFamily: "'Inter', sans-serif" }}>

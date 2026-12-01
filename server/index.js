@@ -123,8 +123,267 @@ const resourceSchema = new mongoose.Schema({
 
 const ResourceModel = mongoose.model('Resource', resourceSchema);
 
+// ── Storage layer: MongoDB when available, in-memory fallback otherwise ──
+const DEFAULT_ROOMS = [
+  { id: 'maths', name: 'Mathematics & Calculus', description: 'Advanced calculus and linear algebra collaboration group.', tag: 'Academic' },
+  { id: 'social', name: 'Social Studies & History', description: 'Discussing world history and modern social structures.', tag: 'Theories' },
+  { id: 'design', name: 'UI/UX Design Studio', description: 'Creative workspace for designers and front-end devs.', tag: 'Creative' },
+  { id: 'coding', name: 'Competitive Coding', description: 'Algorithms, data structures and LeetCode problems.', tag: 'Technical' }
+];
+
+const memoryRooms = new Map(DEFAULT_ROOMS.map(r => [r.id, { ...r, createdAt: new Date().toISOString() }]));
+const memoryMessages = new Map(); // roomId -> array of messages
+const memoryResources = new Map(); // roomId -> array of resources
+const offlineUsers = new Map(); // email -> user
+
+function dbReady() {
+  return mongoose.connection.readyState === 1;
+}
+
+function newId() {
+  return new mongoose.Types.ObjectId().toString();
+}
+
+async function listRooms() {
+  if (dbReady()) {
+    try {
+      const rooms = await RoomModel.find({}).lean();
+      if (rooms.length > 0) {
+        rooms.forEach(r => memoryRooms.set(r.id, r));
+        return rooms;
+      }
+    } catch (e) {
+      console.log('⚠️ MongoDB rooms read failed, using memory:', e.message);
+    }
+  }
+  return Array.from(memoryRooms.values());
+}
+
+async function findRoom(roomId) {
+  if (dbReady()) {
+    try {
+      const room = await RoomModel.findOne({ id: roomId }).lean();
+      if (room) return room;
+    } catch (e) {
+      console.log('⚠️ MongoDB room lookup failed, using memory:', e.message);
+    }
+  }
+  return memoryRooms.get(roomId) || null;
+}
+
+async function createRoomRecord(roomData) {
+  const existing = await findRoom(roomData.id);
+  if (existing) return { exists: true };
+
+  const room = { ...roomData, createdAt: new Date().toISOString() };
+  memoryRooms.set(room.id, room);
+
+  if (dbReady()) {
+    try {
+      await RoomModel.create(room);
+    } catch (e) {
+      console.log('⚠️ MongoDB room write failed, kept in memory:', e.message);
+    }
+  }
+  return { room };
+}
+
+async function deleteRoomRecord(roomId) {
+  memoryRooms.delete(roomId);
+  memoryMessages.delete(roomId);
+  memoryResources.delete(roomId);
+
+  if (dbReady()) {
+    try {
+      await Promise.all([
+        RoomModel.deleteOne({ id: roomId }),
+        MessageModel.deleteMany({ roomId }),
+        ResourceModel.deleteMany({ roomId })
+      ]);
+    } catch (e) {
+      console.log('⚠️ MongoDB room delete failed:', e.message);
+    }
+  }
+}
+
+async function listMessages(roomId, limit = 100) {
+  if (dbReady()) {
+    try {
+      const messages = await MessageModel.find({ roomId }).sort({ createdAt: 1 }).limit(limit).lean();
+      if (messages.length > 0) return messages;
+    } catch (e) {
+      console.log('⚠️ MongoDB message read failed, using memory:', e.message);
+    }
+  }
+  return (memoryMessages.get(roomId) || []).slice(-limit);
+}
+
+async function listRecentMessages(roomId, limit = 20) {
+  if (dbReady()) {
+    try {
+      const messages = await MessageModel.find({ roomId }).sort({ createdAt: -1 }).limit(limit).lean();
+      if (messages.length > 0) return messages;
+    } catch (e) {
+      console.log('⚠️ MongoDB message read failed, using memory:', e.message);
+    }
+  }
+  return (memoryMessages.get(roomId) || []).slice(-limit).reverse();
+}
+
+async function addMessage({ roomId, username, message, time }) {
+  const record = {
+    _id: newId(),
+    roomId,
+    username,
+    message,
+    time,
+    createdAt: new Date().toISOString()
+  };
+
+  if (!memoryMessages.has(roomId)) memoryMessages.set(roomId, []);
+  memoryMessages.get(roomId).push(record);
+
+  if (dbReady()) {
+    try {
+      await MessageModel.create({ roomId, username, message, time });
+    } catch (e) {
+      console.log('⚠️ MongoDB message write failed, kept in memory:', e.message);
+    }
+  }
+  return record;
+}
+
+async function listResources(roomId, limit = 50) {
+  if (dbReady()) {
+    try {
+      const files = await ResourceModel.find({ roomId }).sort({ createdAt: -1 }).limit(limit).lean();
+      if (files.length > 0) return files;
+    } catch (e) {
+      console.log('⚠️ MongoDB resource read failed, using memory:', e.message);
+    }
+  }
+  return (memoryResources.get(roomId) || []).slice(-limit).reverse();
+}
+
+async function addResource(fileData) {
+  const record = {
+    _id: newId(),
+    ...fileData,
+    createdAt: new Date().toISOString()
+  };
+
+  if (!memoryResources.has(fileData.roomId)) memoryResources.set(fileData.roomId, []);
+  memoryResources.get(fileData.roomId).push(record);
+
+  if (dbReady()) {
+    try {
+      await ResourceModel.create(fileData);
+    } catch (e) {
+      console.log('⚠️ MongoDB resource write failed, kept in memory:', e.message);
+    }
+  }
+  return record;
+}
+
+async function findUserByEmail(email) {
+  if (dbReady()) {
+    try {
+      const user = await UserModel.findOne({ email }).lean();
+      if (user) {
+        const normalized = { ...user, _id: String(user._id) };
+        offlineUsers.set(email, normalized);
+        return normalized;
+      }
+    } catch (e) {
+      console.log('⚠️ MongoDB user lookup failed, using memory:', e.message);
+    }
+  }
+  return offlineUsers.get(email) || null;
+}
+
+async function createUserRecord(email, name) {
+  const existing = await findUserByEmail(email);
+  if (existing) return { exists: true };
+
+  const displayName = (name || email.split('@')[0] || 'Student').trim() || 'Student';
+  const user = {
+    _id: newId(),
+    name: displayName,
+    email,
+    avatar: displayName.charAt(0).toUpperCase(),
+    joinedAt: new Date().toISOString()
+  };
+  offlineUsers.set(email, user);
+
+  if (dbReady()) {
+    try {
+      const created = await UserModel.create({ name: displayName, email, avatar: user.avatar });
+      user._id = String(created._id);
+      offlineUsers.set(email, user);
+    } catch (e) {
+      console.log('⚠️ MongoDB user write failed, kept in memory:', e.message);
+    }
+  }
+  return { user };
+}
+
+async function updateUserRecord(email, userId, newName) {
+  const displayName = (newName || '').trim();
+  const cached = email ? offlineUsers.get(email) : null;
+
+  if (displayName && cached) {
+    cached.name = displayName;
+    cached.avatar = displayName.charAt(0).toUpperCase();
+  }
+
+  if (dbReady() && userId) {
+    try {
+      const updated = await UserModel.findByIdAndUpdate(
+        userId,
+        { name: displayName },
+        { new: true }
+      ).lean();
+      if (updated) {
+        const normalized = { ...updated, _id: String(updated._id) };
+        if (email) offlineUsers.set(email, normalized);
+        return normalized;
+      }
+    } catch (e) {
+      console.log('⚠️ MongoDB user update failed, using memory:', e.message);
+    }
+  }
+  return cached;
+}
+
+async function getStats() {
+  let users = offlineUsers.size;
+  let rooms = memoryRooms.size;
+  let messages = Array.from(memoryMessages.values()).reduce((acc, list) => acc + list.length, 0);
+
+  if (dbReady()) {
+    try {
+      users = Math.max(users, await UserModel.countDocuments());
+      rooms = Math.max(rooms, await RoomModel.countDocuments());
+      messages = Math.max(messages, await MessageModel.countDocuments());
+    } catch (e) {
+      console.log('⚠️ MongoDB stats failed, using memory:', e.message);
+    }
+  }
+
+  return {
+    users,
+    rooms,
+    messages,
+    activeNow: Array.from(activeParticipants.values()).reduce((acc, set) => acc + set.size, 0)
+  };
+}
+
 // Seed Initial Rooms if DB is empty
 async function seedRooms() {
+  if (!process.env.MONGODB_URI) {
+    console.log('ℹ️  No MONGODB_URI — using in-memory rooms, users, chat and resources.');
+    return;
+  }
   try {
     const count = await RoomModel.countDocuments();
 
@@ -138,13 +397,7 @@ async function seedRooms() {
     console.log('✅ Chat and Resources reset for fresh session.');
 
     if (count === 0) {
-      const defaultRooms = [
-        { id: 'maths', name: 'Mathematics & Calculus', description: 'Advanced calculus and linear algebra collaboration group.', tag: 'Academic' },
-        { id: 'social', name: 'Social Studies & History', description: 'Discussing world history and modern social structures.', tag: 'Theories' },
-        { id: 'design', name: 'UI/UX Design Studio', description: 'Creative workspace for designers and front-end devs.', tag: 'Creative' },
-        { id: 'coding', name: 'Competitive Coding', description: 'Algorithms, data structures and LeetCode problems.', tag: 'Technical' }
-      ];
-      await RoomModel.insertMany(defaultRooms);
+      await RoomModel.insertMany(DEFAULT_ROOMS);
       console.log('Default rooms seeded in MongoDB');
     }
   } catch (dbErr) {
@@ -158,7 +411,7 @@ seedRooms();
 const activeParticipants = new Map(); // roomId -> Set of participant objects
 
 async function getRoomInfo(roomId) {
-  const room = await RoomModel.findOne({ id: roomId });
+  const room = await findRoom(roomId);
   const active = activeParticipants.get(roomId) || new Set();
   return {
     participants: Array.from(active),
@@ -184,14 +437,18 @@ async function broadcastRoomUpdate(roomId) {
     count: count
   });
 
-  // CLEANUP LOGIC: If room is empty, wipe the DB entries
+  // CLEANUP LOGIC: If room is empty, wipe the stored messages and resources
   if (count === 0) {
     console.log(`🧹 Room [${roomId}] is empty. Cleaning up resources and chat...`);
+    memoryMessages.delete(roomId);
+    memoryResources.delete(roomId);
     try {
-      await Promise.all([
-        MessageModel.deleteMany({ roomId }),
-        ResourceModel.deleteMany({ roomId })
-      ]);
+      if (dbReady()) {
+        await Promise.all([
+          MessageModel.deleteMany({ roomId }),
+          ResourceModel.deleteMany({ roomId })
+        ]);
+      }
       console.log(`✅ Cleanup complete for room [${roomId}]`);
     } catch (err) {
       console.error(`❌ Cleanup failed for room [${roomId}]:`, err);
@@ -240,30 +497,29 @@ io.on('connection', (socket) => {
       activeUserSessions.set(sanitizedEmail, socket.id);
       socket.data.email = sanitizedEmail; // Save for disconnect cleanup
 
-      // Try finding by email
-      let user = await UserModel.findOne({ email: sanitizedEmail });
-
       if (mode === 'login') {
+        let user = await findUserByEmail(sanitizedEmail);
+        // When running without MongoDB, allow restoring a saved session from the
+        // client (which sends the stored name) even after a server restart.
+        if (!user && !dbReady() && userData.name) {
+          const restored = await createUserRecord(sanitizedEmail, userData.name);
+          user = restored.user;
+        }
         if (!user) {
           return socket.emit('auth_error', 'Account not found. Please register first.');
         }
+        console.log(`🔐 User logged in: ${user.name}`);
         return socket.emit('user_registered', user);
       }
 
       if (mode === 'register') {
-        if (user) {
+        const nameToUse = userData.name || sanitizedEmail.split('@')[0];
+        const result = await createUserRecord(sanitizedEmail, nameToUse);
+        if (result.exists) {
           return socket.emit('auth_error', 'Account already exists. Please login instead.');
         }
-
-        // Create new user
-        const nameToUse = userData.name || sanitizedEmail.split('@')[0];
-        user = await UserModel.create({
-          name: nameToUse,
-          email: sanitizedEmail,
-          avatar: nameToUse.charAt(0).toUpperCase()
-        });
-        console.log(`👤 New user registered: ${user.name}`);
-        return socket.emit('user_registered', user);
+        console.log(`👤 New user registered: ${result.user.name}`);
+        return socket.emit('user_registered', result.user);
       }
 
     } catch (err) {
@@ -275,25 +531,21 @@ io.on('connection', (socket) => {
   // Fetch Platform Stats
   socket.on('get_stats', async () => {
     try {
-      const userCount = await UserModel.countDocuments();
-      const roomCount = await RoomModel.countDocuments();
-      const messageCount = await MessageModel.countDocuments();
-
-      socket.emit('stats_data', {
-        users: userCount,
-        rooms: roomCount,
-        messages: messageCount,
-        activeNow: [...activeParticipants.values()].reduce((acc, set) => acc + set.size, 0)
-      });
+      socket.emit('stats_data', await getStats());
     } catch (err) {
       console.log(' Error fetching stats:', err);
     }
   });
 
-  // Fetch all rooms from DB
+  // Fetch all rooms
   socket.on('get_rooms', async () => {
-    const rooms = await RoomModel.find({});
-    socket.emit('rooms_list', rooms);
+    try {
+      const rooms = await listRooms();
+      socket.emit('rooms_list', rooms);
+    } catch (err) {
+      console.log('❌ Error fetching rooms:', err);
+      socket.emit('rooms_list', []);
+    }
   });
 
   // User joins a room
@@ -301,7 +553,7 @@ io.on('connection', (socket) => {
     console.log(` ${username} attempting to join room [${roomId}]`);
 
     // Server-side Security Check for Room Key
-    const roomInDb = await RoomModel.findOne({ id: roomId });
+    const roomInDb = await findRoom(roomId);
     if (roomInDb && roomInDb.roomKey && roomInDb.roomKey !== roomKey) {
       console.log(`Blocked join for ${username}: Incorrect Key`);
       return socket.emit('join_error', 'Invalid Room Key. Access Denied.');
@@ -313,7 +565,7 @@ io.on('connection', (socket) => {
     socket.username = username;
 
     // Fetch message history
-    const history = await MessageModel.find({ roomId }).sort({ createdAt: 1 }).limit(100);
+    const history = await listMessages(roomId);
     socket.emit('message_history', history);
 
     // Add to active memory
@@ -369,21 +621,32 @@ io.on('connection', (socket) => {
   socket.on('send_message', async ({ roomId, message, username }) => {
     const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
-    // Save to DB
-    await MessageModel.create({ roomId, username, message, time });
+    try {
+      const saved = await addMessage({ roomId, username, message, time });
 
-    io.in(roomId).emit('receive_message', {
-      id: Date.now().toString(),
-      username,
-      message,
-      time
-    });
+      io.in(roomId).emit('receive_message', {
+        id: saved._id,
+        username,
+        message,
+        time,
+        createdAt: saved.createdAt
+      });
+    } catch (err) {
+      console.log('❌ Error sending message:', err.message);
+      io.in(roomId).emit('receive_message', {
+        id: Date.now().toString(),
+        username,
+        message,
+        time,
+        createdAt: new Date().toISOString()
+      });
+    }
   });
 
   socket.on('delete_room', async (roomId) => {
     console.log(` Deleting room: ${roomId}`);
     try {
-      await RoomModel.deleteOne({ id: roomId });
+      await deleteRoomRecord(roomId);
       activeParticipants.delete(roomId);
 
       // Notify everyone the room is gone
@@ -403,16 +666,13 @@ io.on('connection', (socket) => {
     console.log(`Creating room: ${roomData.name} (${roomData.id})`);
     try {
       // 1. Check if room ID already exists
-      const existing = await RoomModel.findOne({ id: roomData.id });
-      if (existing) {
+      const result = await createRoomRecord(roomData);
+      if (result.exists) {
         return socket.emit('error', 'A room with this name already exists.');
       }
 
-      // 2. Save to MongoDB
-      await RoomModel.create(roomData);
-
-      // 3. Refresh the room list for EVERYONE on the platform immediately
-      const rooms = await RoomModel.find({});
+      // 2. Refresh the room list for EVERYONE on the platform immediately
+      const rooms = await listRooms();
       io.emit('rooms_list', rooms);
       io.emit('room_created', rooms); // Redundant for safety
 
@@ -425,8 +685,8 @@ io.on('connection', (socket) => {
 
   socket.on('update_username', async ({ userId, newName, roomId }) => {
     try {
-      // Update in DB
-      await UserModel.findByIdAndUpdate(userId, { name: newName });
+      // Update stored user (MongoDB or memory)
+      const user = await updateUserRecord(socket.data.email, userId, newName);
 
       // Update in active memory if in a room
       if (roomId && activeParticipants.has(roomId)) {
@@ -448,8 +708,7 @@ io.on('connection', (socket) => {
       }
 
       // Notify the requester
-      const user = await UserModel.findById(userId);
-      socket.emit('user_registered', user);
+      if (user) socket.emit('user_registered', user);
     } catch (err) {
       console.log('Error updating username:', err);
     }
@@ -474,19 +733,19 @@ io.on('connection', (socket) => {
   // Resource Sharing
   socket.on('share_file', async (fileData) => {
     try {
-      const resource = await ResourceModel.create(fileData);
+      const resource = await addResource(fileData);
       io.to(fileData.roomId).emit('new_file', resource);
     } catch (err) {
-      console.log(' Error sharing file:', err);
+      console.log('❌ Error sharing file:', err);
     }
   });
 
   socket.on('get_files', async (roomId) => {
     try {
-      const files = await ResourceModel.find({ roomId }).sort({ createdAt: -1 });
-      socket.emit('files_list', files);
+      socket.emit('files_list', await listResources(roomId));
     } catch (err) {
-      console.log(' Error fetching files:', err);
+      console.log('❌ Error fetching files:', err);
+      socket.emit('files_list', []);
     }
   });
 
@@ -537,9 +796,9 @@ io.on('connection', (socket) => {
 
   socket.on('get_study_summary', async (roomId) => {
     try {
-      const room = await RoomModel.findOne({ id: roomId });
-      const recentMessages = await MessageModel.find({ roomId }).limit(20).sort({ createdAt: -1 });
-      const files = await ResourceModel.find({ roomId }).limit(5);
+      const room = await findRoom(roomId);
+      const recentMessages = await listRecentMessages(roomId, 20);
+      const files = await listResources(roomId, 5);
 
       const messageText = recentMessages.map(m => `[${m.username}]: ${m.message}`).join('\n');
       const fileNames = files.map(f => f.fileName).join(', ');

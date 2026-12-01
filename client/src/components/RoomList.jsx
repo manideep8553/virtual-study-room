@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Trash2 } from 'lucide-react';
 
-const RoomList = ({ socket, currentUser, onJoinRoom }) => {
+const RoomList = ({ socket, onJoinRoom }) => {
     const [rooms, setRooms] = useState([]);
     const [searchQuery, setSearchQuery] = useState('');
     const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
@@ -21,14 +21,6 @@ const RoomList = ({ socket, currentUser, onJoinRoom }) => {
             setRooms(prev => prev.map(r => r.id === data.roomId ? { ...r, participants: data.count } : r));
         };
 
-        const handleRoomCreated = (roomData) => {
-            if (Array.isArray(roomData)) {
-                setRooms(roomData);
-            } else {
-                setRooms(prev => [...prev.filter(r => r.id !== roomData.id), roomData]);
-            }
-        };
-
         const handleRoomDeleted = (roomId) => {
             setRooms(prev => prev.filter(r => r.id !== roomId));
         };
@@ -38,18 +30,13 @@ const RoomList = ({ socket, currentUser, onJoinRoom }) => {
         socket.on('room_deleted', handleRoomDeleted);
         socket.on('room_created', handleRoomsList); // Use handleRoomsList for room_created too to get full update
 
-        const interval = setInterval(() => {
-            rooms.forEach(room => socket.emit('preview_room', room.id));
-        }, 3000);
-
         return () => {
-            clearInterval(interval);
             socket.off('rooms_list', handleRoomsList);
             socket.off('room_count', handleCount);
             socket.off('room_deleted', handleRoomDeleted);
-            socket.off('room_created', handleRoomCreated);
+            socket.off('room_created', handleRoomsList);
         };
-    }, [socket, rooms.length]); // Re-run preview logic if count changes
+    }, [socket]);
 
     const handleDeleteRoom = (e, roomId) => {
         e.stopPropagation();
@@ -75,8 +62,17 @@ const RoomList = ({ socket, currentUser, onJoinRoom }) => {
         // Persist to MongoDB through socket
         socket.emit('create_room', { ...roomData, roomKey: newRoom.roomKey });
 
+        if (newRoom.roomKey) {
+            sessionStorage.setItem(`roomKey_${roomId}`, newRoom.roomKey);
+        } else {
+            sessionStorage.removeItem(`roomKey_${roomId}`);
+        }
+
         setIsCreateModalOpen(false);
         setNewRoom({ name: '', description: '', tag: 'Academic', roomKey: '' });
+
+        // Join the room we just created
+        onJoinRoom(roomId, roomData.name);
     };
 
     const filteredRooms = rooms.filter(room =>
