@@ -1,4 +1,6 @@
 require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
 const express = require('express');
 const http = require('http');
 const https = require('https');
@@ -43,7 +45,11 @@ app.get('/api/ice-servers', async (req, res) => {
     try {
         const data = await getCloudflareICEServers();
         // data.iceServers contains urls, username, credential
-        res.json(data.iceServers || data);
+        const iceServers = Array.isArray(data) ? data : data.iceServers;
+        if (!Array.isArray(iceServers) || iceServers.length === 0) {
+            throw new Error(data.error || 'Cloudflare TURN returned no ICE servers');
+        }
+        res.json(iceServers);
     } catch (err) {
         console.error('Cloudflare TURN error:', err.message);
         // Fallback to Google STUN if Cloudflare fails
@@ -52,6 +58,15 @@ app.get('/api/ice-servers', async (req, res) => {
             { urls: 'stun:stun1.l.google.com:19302' }
         ]);
     }
+});
+
+// Lightweight health check (useful for uptime monitors to avoid Render cold starts)
+app.get('/health', (req, res) => {
+    res.json({
+        status: 'ok',
+        storage: dbReady() ? 'mongodb' : 'local',
+        uptime: Math.round(process.uptime())
+    });
 });
 
 const server = http.createServer(app);
@@ -66,11 +81,11 @@ const io = new Server(server, {
 // MongoDB Connection
 const MONGODB_URI = process.env.MONGODB_URI;
 if (MONGODB_URI) {
-  mongoose.connect(MONGODB_URI)
+  mongoose.connect(MONGODB_URI, { serverSelectionTimeoutMS: 8000 })
     .then(() => console.log(' MongoDB Connected Successfully'))
     .catch(err => console.log(' DB Connection Error:', err));
 } else {
-  console.log('⚠️  No MONGODB_URI found in .env. Persistence disabled.');
+  console.log('ℹ️  No MONGODB_URI found. Using local file persistence (server/.data).');
 }
 
 // Room Schema for DB Persistence
@@ -103,8 +118,8 @@ const MessageModel = mongoose.model('Message', messageSchema);
 
 // User Schema for Persistence
 const userSchema = new mongoose.Schema({
-  name: { type: String, unique: true },
-  email: String,
+  name: { type: String },
+  email: { type: String, index: true },
   avatar: String,
   joinedAt: { type: Date, default: Date.now }
 });
@@ -135,6 +150,40 @@ const memoryRooms = new Map(DEFAULT_ROOMS.map(r => [r.id, { ...r, createdAt: new
 const memoryMessages = new Map(); // roomId -> array of messages
 const memoryResources = new Map(); // roomId -> array of resources
 const offlineUsers = new Map(); // email -> user
+
+const DATA_DIR = path.join(__dirname, '.data');
+const DATA_FILE = path.join(DATA_DIR, 'store.json');
+
+function loadStore() {
+  if (process.env.MONGODB_URI) return;
+  try {
+    const saved = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    if (saved.users) Object.entries(saved.users).forEach(([email, user]) => offlineUsers.set(email, user));
+    if (saved.rooms) Object.entries(saved.rooms).forEach(([id, room]) => memoryRooms.set(id, room));
+    if (saved.messages) Object.entries(saved.messages).forEach(([id, list]) => memoryMessages.set(id, list));
+    if (saved.resources) Object.entries(saved.resources).forEach(([id, list]) => memoryResources.set(id, list));
+    console.log(`💾 Loaded ${offlineUsers.size} saved account(s) from local storage.`);
+  } catch {
+    // no saved data yet
+  }
+}
+
+function saveStore() {
+  if (process.env.MONGODB_URI) return;
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(DATA_FILE, JSON.stringify({
+      users: Object.fromEntries(offlineUsers),
+      rooms: Object.fromEntries(memoryRooms),
+      messages: Object.fromEntries(memoryMessages),
+      resources: Object.fromEntries(memoryResources)
+    }, null, 2));
+  } catch (e) {
+    console.log('⚠️ Could not save local data:', e.message);
+  }
+}
+
+loadStore();
 
 function dbReady() {
   return mongoose.connection.readyState === 1;
@@ -185,6 +234,7 @@ async function createRoomRecord(roomData) {
       console.log('⚠️ MongoDB room write failed, kept in memory:', e.message);
     }
   }
+  saveStore();
   return { room };
 }
 
@@ -192,6 +242,7 @@ async function deleteRoomRecord(roomId) {
   memoryRooms.delete(roomId);
   memoryMessages.delete(roomId);
   memoryResources.delete(roomId);
+  saveStore();
 
   if (dbReady()) {
     try {
@@ -242,6 +293,7 @@ async function addMessage({ roomId, username, message, time }) {
 
   if (!memoryMessages.has(roomId)) memoryMessages.set(roomId, []);
   memoryMessages.get(roomId).push(record);
+  saveStore();
 
   if (dbReady()) {
     try {
@@ -274,6 +326,7 @@ async function addResource(fileData) {
 
   if (!memoryResources.has(fileData.roomId)) memoryResources.set(fileData.roomId, []);
   memoryResources.get(fileData.roomId).push(record);
+  saveStore();
 
   if (dbReady()) {
     try {
@@ -324,6 +377,7 @@ async function createUserRecord(email, name) {
       console.log('⚠️ MongoDB user write failed, kept in memory:', e.message);
     }
   }
+  saveStore();
   return { user };
 }
 
@@ -334,6 +388,7 @@ async function updateUserRecord(email, userId, newName) {
   if (displayName && cached) {
     cached.name = displayName;
     cached.avatar = displayName.charAt(0).toUpperCase();
+    saveStore();
   }
 
   if (dbReady() && userId) {
@@ -346,6 +401,7 @@ async function updateUserRecord(email, userId, newName) {
       if (updated) {
         const normalized = { ...updated, _id: String(updated._id) };
         if (email) offlineUsers.set(email, normalized);
+        saveStore();
         return normalized;
       }
     } catch (e) {
@@ -442,6 +498,7 @@ async function broadcastRoomUpdate(roomId) {
     console.log(`🧹 Room [${roomId}] is empty. Cleaning up resources and chat...`);
     memoryMessages.delete(roomId);
     memoryResources.delete(roomId);
+    saveStore();
     try {
       if (dbReady()) {
         await Promise.all([

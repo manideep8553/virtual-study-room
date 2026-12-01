@@ -4,6 +4,9 @@ dist/
 build/
 .DS_Store
 
+# Local in-memory fallback data
+.data/
+
 # Environment Variables
 .env
 .env.local

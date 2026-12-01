@@ -7,7 +7,13 @@ import StudyRoom from './components/StudyRoom';
 import { io } from 'socket.io-client';
 
 const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || `http://${window.location.hostname}:3001`;
-const socket = io(BACKEND_URL);
+const socket = io(BACKEND_URL, {
+  transports: ['websocket', 'polling'],
+  reconnection: true,
+  reconnectionDelay: 500,
+  reconnectionDelayMax: 3000,
+  timeout: 10000
+});
 
 function App() {
   const [isLoggedIn, setIsLoggedIn] = useState(false);
@@ -18,14 +24,8 @@ function App() {
 
   const [showProfile, setShowProfile] = useState(false);
 
-  // Auto-login persistence
+  // Auth listeners (login is always explicit; no silent auto-login)
   useEffect(() => {
-    const savedUser = localStorage.getItem('vstudy_user');
-    if (savedUser) {
-      const user = JSON.parse(savedUser);
-      socket.emit('register_user', { email: user.email, name: user.name, mode: 'login' });
-    }
-
     const handleUserRegistered = (user) => {
       console.log(" Auth Success! Logged in as:", user.name);
       localStorage.setItem('vstudy_user', JSON.stringify(user));

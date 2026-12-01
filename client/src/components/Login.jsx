@@ -127,6 +127,10 @@ const Login = ({ onLogin, onToggle }) => {
                             <div style={{ position: 'relative' }}>
                                 <input
                                     type="email"
+                                    name="email"
+                                    autoComplete="username"
+                                    autoCapitalize="none"
+                                    spellCheck={false}
                                     placeholder="you@example.com"
                                     value={email}
                                     onChange={(e) => setEmail(e.target.value)}
@@ -168,6 +172,8 @@ const Login = ({ onLogin, onToggle }) => {
                             <div style={{ position: 'relative' }}>
                                 <input
                                     type="password"
+                                    name="password"
+                                    autoComplete="current-password"
                                     placeholder="••••••••"
                                     value={password}
                                     onChange={(e) => setPassword(e.target.value)}

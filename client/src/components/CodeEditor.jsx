@@ -3,14 +3,64 @@ import Editor from '@monaco-editor/react';
 import { Play, Share2, Users, Lock, Terminal, ChevronDown, Code2, Loader2, CheckCircle, XCircle, Trash2 } from 'lucide-react';
 
 const LANGUAGES = [
-    { id: 'python', label: 'Python', judge0Id: 71, defaultCode: '# Write your Python code here\ndef solve(n):\n    return n * 2\n\nn = int(input())\nprint(solve(n))\n' },
-    { id: 'javascript', label: 'JavaScript', judge0Id: 63, defaultCode: '// Write your JavaScript code here\nconst fs = require("fs");\nconst input = fs.readFileSync("/dev/stdin", "utf-8").trim();\nif(input) console.log(parseInt(input) * 2);\n' },
-    { id: 'java', label: 'Java', judge0Id: 62, defaultCode: 'import java.util.Scanner;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        int n = sc.nextInt();\n        System.out.println(n * 2);\n    }\n}\n' },
-    { id: 'cpp', label: 'C++', judge0Id: 54, defaultCode: '#include<iostream>\nusing namespace std;\n\nint main(){\n    int n;\n    cin >> n;\n    cout << n * 2 << endl;\n    return 0;\n}\n' },
-    { id: 'c', label: 'C', judge0Id: 50, defaultCode: '#include<stdio.h>\n\nint main(){\n    int n;\n    scanf("%d", &n);\n    printf("%d\\n", n * 2);\n    return 0;\n}\n' },
+    { id: 'python', label: 'Python', judge0Id: 71, wandbox: 'cpython-3.10.22', defaultCode: '# Write your Python code here\ndef solve(n):\n    return n * 2\n\nn = int(input())\nprint(solve(n))\n' },
+    { id: 'javascript', label: 'JavaScript', judge0Id: 63, wandbox: 'nodejs-20.17.0', defaultCode: '// Write your JavaScript code here\nconst fs = require("fs");\nconst input = fs.readFileSync("/dev/stdin", "utf-8").trim();\nif(input) console.log(parseInt(input) * 2);\n' },
+    { id: 'java', label: 'Java', judge0Id: 62, wandbox: 'openjdk-jdk-21+35', defaultCode: 'import java.util.Scanner;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        int n = sc.nextInt();\n        System.out.println(n * 2);\n    }\n}\n' },
+    { id: 'cpp', label: 'C++', judge0Id: 54, wandbox: 'gcc-13.2.0', defaultCode: '#include<iostream>\nusing namespace std;\n\nint main(){\n    int n;\n    cin >> n;\n    cout << n * 2 << endl;\n    return 0;\n}\n' },
+    { id: 'c', label: 'C', judge0Id: 50, wandbox: 'gcc-13.2.0-c', defaultCode: '#include<stdio.h>\n\nint main(){\n    int n;\n    scanf("%d", &n);\n    printf("%d\\n", n * 2);\n    return 0;\n}\n' },
 ];
 
+const WANDBOX_URL = 'https://wandbox.org/api/compile.json';
 const JUDGE0_URL = 'https://ce.judge0.com/submissions?base64_encoded=false&wait=true';
+
+const runOnWandbox = async (language, sourceCode, stdin) => {
+    const code = language.id === 'java'
+        ? sourceCode.replace(/\bpublic\s+(class|interface|enum)\b/g, '$1')
+        : sourceCode;
+
+    const resp = await fetch(WANDBOX_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code, compiler: language.wandbox, stdin: stdin || '' })
+    });
+    if (!resp.ok) throw new Error(`Wandbox HTTP ${resp.status}`);
+    const data = await resp.json();
+    if (data.error) throw new Error(data.error);
+
+    const compileError = data.compiler_error || '';
+    const stdout = data.program_output || '';
+    const stderr = compileError || data.program_error || '';
+    const exitCode = String(data.status) === '0' && !compileError ? 0 : 1;
+    return {
+        stdout,
+        stderr,
+        exitCode,
+        status: exitCode === 0 ? 'Success' : 'Error',
+        language: language.label
+    };
+};
+
+const runOnJudge0 = async (language, sourceCode, stdin) => {
+    const resp = await fetch(JUDGE0_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            source_code: sourceCode,
+            language_id: language.judge0Id,
+            stdin: stdin || ''
+        })
+    });
+    if (!resp.ok) throw new Error(`Judge0 HTTP ${resp.status}`);
+    const data = await resp.json();
+    const isError = data.status?.id > 3 || !!data.compile_output;
+    return {
+        stdout: data.stdout || '',
+        stderr: data.compile_output || data.stderr || data.message || '',
+        exitCode: isError ? 1 : 0,
+        status: data.status?.description || (isError ? 'Error' : 'Success'),
+        language: language.label
+    };
+};
 
 const CodeEditor = ({ socket, roomId, username }) => {
     const [code, setCode] = useState(LANGUAGES[0].defaultCode);
@@ -103,28 +153,15 @@ const CodeEditor = ({ socket, roomId, username }) => {
     const runCode = async () => {
         setIsRunning(true);
         setOutput(null);
+        let result;
         try {
-            const resp = await fetch(JUDGE0_URL, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    source_code: codeRef.current,
-                    language_id: language.judge0Id,
-                    stdin: testInput || ""
-                })
-            });
-            const data = await resp.json();
-            
-            // Judge0 returns base64_encoded=false, so we get plain strings
-            const isError = data.status?.id > 3; 
-            const result = {
-                stdout: data.stdout || '',
-                stderr: data.compile_output || data.stderr || data.message || '',
-                exitCode: isError ? 1 : 0,
-                status: data.status?.description || (isError ? 'Error' : 'Success'),
-                language: language.label
-            };
-            
+            try {
+                result = await runOnWandbox(language, codeRef.current, testInput);
+            } catch (primaryErr) {
+                console.warn('Wandbox failed, trying Judge0:', primaryErr.message);
+                result = await runOnJudge0(language, codeRef.current, testInput);
+            }
+
             setOutput(result);
             setIsRunning(false);
 
@@ -132,8 +169,14 @@ const CodeEditor = ({ socket, roomId, username }) => {
             if (shareMode !== 'private') {
                 socket?.emit('code_run_result', { roomId, ...result });
             }
-        } catch {
-            setOutput({ stdout: '', stderr: 'Network error: Could not reach the execution server.', exitCode: 1 });
+        } catch (err) {
+            setOutput({
+                stdout: '',
+                stderr: `Network error: Could not reach the code execution server. ${err.message || ''}`.trim(),
+                exitCode: 1,
+                status: 'Error',
+                language: language.label
+            });
             setIsRunning(false);
         }
     };
