@@ -1,6 +1,6 @@
-require('dotenv').config();
-const fs = require('fs');
 const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '.env') });
+const fs = require('fs');
 const express = require('express');
 const http = require('http');
 const https = require('https');
@@ -11,6 +11,93 @@ const mongoose = require('mongoose');
 const app = express();
 app.use(cors());
 app.use(express.json());
+
+// ── Code execution proxy ──
+const WANDBOX_COMPILERS = {
+  python: 'cpython-3.10.22',
+  javascript: 'nodejs-20.17.0',
+  java: 'openjdk-jdk-21+35',
+  cpp: 'gcc-13.2.0',
+  c: 'gcc-13.2.0-c'
+};
+
+const JUDGE0_IDS = {
+  python: 71,
+  javascript: 63,
+  java: 62,
+  cpp: 54,
+  c: 50
+};
+
+async function runOnWandbox(language, sourceCode, stdin) {
+  const compiler = WANDBOX_COMPILERS[language];
+  if (!compiler) throw new Error('Unsupported language');
+
+  const code = language === 'java'
+    ? sourceCode.replace(/\bpublic\s+(class|interface|enum)\b/g, '$1')
+    : sourceCode;
+
+  const resp = await fetch('https://wandbox.org/api/compile.json', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code, compiler, stdin: stdin || '' })
+  });
+  if (!resp.ok) throw new Error(`Wandbox HTTP ${resp.status}`);
+
+  const data = await resp.json();
+  if (data.error) throw new Error(data.error);
+
+  const compileError = data.compiler_error || '';
+  const exitCode = String(data.status) === '0' && !compileError ? 0 : 1;
+  return {
+    stdout: data.program_output || '',
+    stderr: compileError || data.program_error || '',
+    exitCode,
+    status: exitCode === 0 ? 'Success' : 'Error',
+    language
+  };
+}
+
+async function runOnJudge0(language, sourceCode, stdin) {
+  const languageId = JUDGE0_IDS[language];
+  if (!languageId) throw new Error('Unsupported language');
+
+  const resp = await fetch('https://ce.judge0.com/submissions?base64_encoded=false&wait=true', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source_code: sourceCode, language_id: languageId, stdin: stdin || '' })
+  });
+  if (!resp.ok) throw new Error(`Judge0 HTTP ${resp.status}`);
+
+  const data = await resp.json();
+  const isError = data.status?.id > 3 || !!data.compile_output;
+  return {
+    stdout: data.stdout || '',
+    stderr: data.compile_output || data.stderr || data.message || '',
+    exitCode: isError ? 1 : 0,
+    status: data.status?.description || (isError ? 'Error' : 'Success'),
+    language
+  };
+}
+
+app.post('/api/run-code', async (req, res) => {
+  const { language, code, stdin } = req.body || {};
+  if (!language || typeof code !== 'string') {
+    return res.status(400).json({ error: 'language and code are required' });
+  }
+
+  try {
+    try {
+      return res.json(await runOnWandbox(language, code, stdin));
+    } catch (primaryErr) {
+      console.warn('Wandbox failed, trying Judge0:', primaryErr.message);
+      return res.json(await runOnJudge0(language, code, stdin));
+    }
+  } catch (err) {
+    console.error('Code execution failed:', err.message);
+    return res.status(502).json({ error: `Code execution service unavailable: ${err.message}` });
+  }
+});
 
 // Cloudflare TURN credential generator
 async function getCloudflareICEServers() {
@@ -40,8 +127,18 @@ async function getCloudflareICEServers() {
     });
 }
 
+const STUN_SERVERS = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' }
+];
+
 // REST endpoint — client fetches fresh TURN credentials before each call
 app.get('/api/ice-servers', async (req, res) => {
+    if (!process.env.CF_TURN_TOKEN_ID || !process.env.CF_TURN_API_TOKEN) {
+        console.warn('Cloudflare TURN not configured — using public STUN servers.');
+        return res.json(STUN_SERVERS);
+    }
+
     try {
         const data = await getCloudflareICEServers();
         // data.iceServers contains urls, username, credential
@@ -53,10 +150,7 @@ app.get('/api/ice-servers', async (req, res) => {
     } catch (err) {
         console.error('Cloudflare TURN error:', err.message);
         // Fallback to Google STUN if Cloudflare fails
-        res.json([
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun1.l.google.com:19302' }
-        ]);
+        res.json(STUN_SERVERS);
     }
 });
 
@@ -77,6 +171,26 @@ const io = new Server(server, {
   connectTimeout: 45000,
   transports: ['websocket', 'polling'] // Allow fallback
 });
+
+const REQUIRED_ENV = {
+  MongoDB: ['MONGODB_URI'],
+  Gemini: ['GEMINI_API_KEY'],
+  'Cloudflare TURN': ['CF_TURN_TOKEN_ID', 'CF_TURN_API_TOKEN']
+};
+
+function logEnvConfiguration() {
+  console.log('Environment configuration:');
+  for (const [service, keys] of Object.entries(REQUIRED_ENV)) {
+    const missing = keys.filter(key => !process.env[key]);
+    console.log(
+      missing.length
+        ? `  ${service}: NOT configured (missing ${missing.join(', ')})`
+        : `  ${service}: configured`
+    );
+  }
+}
+
+logEnvConfiguration();
 
 // MongoDB Connection
 const MONGODB_URI = process.env.MONGODB_URI;
@@ -881,8 +995,9 @@ Shared files: ${fileNames || 'None'}
 Chat transcript:
 ${messageText || 'No messages yet.'}`;
 
+        const geminiModel = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
         const resp = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${geminiKey}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${geminiKey}`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
